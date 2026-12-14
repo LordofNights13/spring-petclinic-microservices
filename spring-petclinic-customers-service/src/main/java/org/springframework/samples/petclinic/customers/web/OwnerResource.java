@@ -66,6 +66,7 @@ class OwnerResource {
      */
     @GetMapping(value = "/{ownerId}")
     public Optional<Owner> findOwner(@PathVariable("ownerId") @Min(1) int ownerId) {
+        // etki analizi testi: PR yorumunu denemek icin eklendi
         return ownerRepository.findById(ownerId);
     }
 
