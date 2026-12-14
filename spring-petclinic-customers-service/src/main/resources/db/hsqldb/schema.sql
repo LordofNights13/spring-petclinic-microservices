@@ -8,7 +8,7 @@ CREATE TABLE types (
 );
 CREATE INDEX types_name ON types (name);
 
-CREATE TABLE owners (
+CREATE TABLE owners ( -- etki analizi testi
   id         INTEGER IDENTITY PRIMARY KEY,
   first_name VARCHAR(30),
   last_name  VARCHAR(30),
