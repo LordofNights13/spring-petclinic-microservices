@@ -1,0 +1,136 @@
+# Değişiklik etki analizi: her pull request'te analiz edilen reponun grafını kurar, PR'ın
+# değiştirdiği metotlardan etki analizini çalıştırır ve sonucu PR'a yorum olarak yazar.
+# Her yeni push'ta aynı yorum güncellenir. Ayrıntılar: docs/github-actions.md
+#
+# Kurulum, ANALİZ EDİLECEK repoda (seam reposunda değil):
+#   1. Bu dosyayı .github/workflows/seam-impact.yml olarak kopyalayın.
+#   2. Seam reposu özelse, yalnızca o repoya "Contents: Read-only" izni olan bir fine-grained
+#      personal access token oluşturun ve analiz edilen repoda SEAM_REPO_TOKEN adıyla
+#      Settings > Secrets and variables > Actions altına ekleyin. Seam reposu herkese açıksa
+#      bu adım gerekmez.
+#   3. Seam başka bir hesapta ya da dalda duruyorsa aşağıdaki SEAM_REPO ve SEAM_REF değerlerini
+#      değiştirin.
+#
+# Neo4j, JDK ya da Maven gerekmez: graf yalnızca kaynak koddan kurulur ve etki yürüyüşü
+# graph.json üzerinde (--backend memory) çalışır.
+
+name: Etki analizi
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: seam-impact-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  SEAM_REPO: Yousuf4455/seam
+  SEAM_REF: github-actions-etki-raporu   # dal master'a birlesince master yapin
+  GRAPHIFY_VERSION: "0.9.92"
+
+jobs:
+  impact:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Graf, PR'ın ucundaki kodla kurulur; böylece git farkındaki satır numaraları grafla örtüşür.
+      # Tam geçmiş, PR tabanıyla ortak atayı bulmak için gerekli.
+      - name: Analiz edilecek repoyu çek
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: target
+          fetch-depth: 0
+
+      # Seam ayrı bir klasöre çekilir; hedef reponun grafına karışmaz.
+      - name: Seam'i çek
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SEAM_REPO }}
+          ref: ${{ env.SEAM_REF }}
+          path: seam-tool
+          token: ${{ secrets.SEAM_REPO_TOKEN || github.token }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: seam-tool/pyproject.toml
+
+      # Graphify PyPI'daki kaynak paketinden kurulur ve graf geçişi yaması uygulanır;
+      # Graphify fork'una gerek yoktur.
+      - name: Graphify'ı (graf geçişi yamasıyla) ve Seam'i kur
+        run: |
+          pip download --no-deps --no-binary :all: "graphifyy==${GRAPHIFY_VERSION}" -d "$RUNNER_TEMP/gdl"
+          tar -xzf "$RUNNER_TEMP/gdl/graphifyy-${GRAPHIFY_VERSION}.tar.gz" -C "$RUNNER_TEMP"
+          sed 's/\r$//' seam-tool/patches/graphify-graph-passes.patch > "$RUNNER_TEMP/graph-passes.patch"
+          git -C "$RUNNER_TEMP/graphifyy-${GRAPHIFY_VERSION}" apply -p1 "$RUNNER_TEMP/graph-passes.patch"
+          pip install "$RUNNER_TEMP/graphifyy-${GRAPHIFY_VERSION}[sql]"
+          pip install ./seam-tool
+          python - <<'PY'
+          from graphify.graph_passes import registered_passes
+          names = [p.name for p in registered_passes()]
+          assert "seam" in names, f"seam graf geçişi bulunamadı: {names}"
+          print("graf geçişleri:", names)
+          PY
+
+      - name: Grafı kur (dil içi graf ve sınır kenarları)
+        working-directory: target
+        run: graphify update . --force
+
+      - name: Etki analizi
+        working-directory: target
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # GitHub'ın "Files changed" sekmesiyle aynı fark: ortak ata .. PR ucu
+          MB=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          AUTHOR=$(git log -1 --format=%an "$HEAD_SHA")
+          set +e
+          seam l4 impact . --backend memory --base "$MB" --head "$HEAD_SHA" --me "$AUTHOR" \
+            --json "$RUNNER_TEMP/impact.json" --markdown "$RUNNER_TEMP/impact.md"
+          code=$?
+          set -e
+          # Çıkış kodu 1 ve Markdown var: değişiklik grafta bir düğüme dokunmuyor, geçerli bir sonuç.
+          if [ ! -s "$RUNNER_TEMP/impact.md" ]; then
+            echo "::error::etki analizi başarısız (çıkış kodu $code)"
+            [ "$code" -ne 0 ] || code=1
+            exit "$code"
+          fi
+          cat "$RUNNER_TEMP/impact.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # Başka bir hesabın fork'undan gelen PR'larda GitHub yazma izni vermez; o durumda rapor
+      # yalnızca iş özetinde (Summary) görünür.
+      - name: PR'a yorum yaz ya da mevcut yorumu güncelle
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --paginate \
+                 --jq '.[] | select(.body | startswith("<!-- seam-impact -->")) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" \
+              -F body=@"$RUNNER_TEMP/impact.md" > /dev/null
+            echo "yorum güncellendi: $id"
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" \
+              -F body=@"$RUNNER_TEMP/impact.md" > /dev/null
+            echo "yorum eklendi"
+          fi
+
+      - name: Raporu sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: etki-analizi
+          path: |
+            ${{ runner.temp }}/impact.md
+            ${{ runner.temp }}/impact.json
+          if-no-files-found: ignore
