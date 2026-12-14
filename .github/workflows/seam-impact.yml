@@ -30,7 +30,7 @@ concurrency:
 
 env:
   SEAM_REPO: Yousuf4455/seam
-  SEAM_REF: github-actions-etki-raporu   # dal master'a birlesince master yapin
+  SEAM_REF: master
   GRAPHIFY_VERSION: "0.9.92"
 
 jobs:
